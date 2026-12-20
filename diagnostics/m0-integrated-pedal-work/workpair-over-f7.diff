@@ -1,0 +1,165 @@
+--- a/native/src/runtime/step.cpp
++++ b/native/src/runtime/step.cpp
+@@ -8,6 +8,9 @@
+ // trees the binding boxes after the mutable section commits.
+ 
+ #include "step.hpp"
++#if defined(BIKE_WORKPAIR_WITNESS)
++#include "workpair_observer.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -1516,6 +1519,12 @@
+                 // omission the oracle calls out). ensure_posvel_fresh
+                 // would leave the prior interval's arena in place.
+                 refresh_forward(m, d);
++#if defined(BIKE_WORKPAIR_WITNESS)
++                if (advance && !initializing_)
++                    workpair::before_compute(step_, m, d, engaged(rider_control_), command,
++                        control_clock_.period_s, stepper_->rider_contacts().state().enabled,
++                        config_.intent.enabled, sensed);
++#endif
+                 torques = engaged(rider_control_).compute(
+                     d, command, advance,
+                     advance && !initializing_ ? control_clock_.period_s : dt,
+@@ -1533,13 +1542,27 @@
+                     // (physical_runtime.py:391).
+                     sensed);
+                 if (advance) {
++#if defined(BIKE_WORKPAIR_WITNESS)
++                    if (!initializing_ && (step_ == 8 || step_ == 12 || step_ == 16 || step_ == 20))
++                        workpair::select(step_, engaged(rider_control_), control_clock_.held(), torques);
++#endif
+                     control_clock_.hold(torques);
+-                    if (!initializing_)
+-                        held_rider_terms_ = engaged(rider_control_).state().last_terms;
++                    if (!initializing_) {
++#if defined(BIKE_WORKPAIR_WITNESS)
++                        if (workpair::replaced_period(step_))
++                            held_rider_terms_ = workpair::held_terms(step_, torques);
++                        else
++#endif
++                            held_rider_terms_ = engaged(rider_control_).state().last_terms;
++                    }
+                 }
+             } else {
+                 torques = control_clock_.held();
+             }
++#if defined(BIKE_WORKPAIR_WITNESS)
++            if (advance && !initializing_)
++                workpair::before_write(step_, engaged(rider_control_), torques);
++#endif
+             engaged(rider_control_).write(d, torques);
+         }
+         const auto total = accumulator_.total();
+@@ -1767,13 +1790,26 @@
+         if (posvel_fresh()) {
+             // R2: identical acc-stage inputs since the force-phase forward
+             // mean mj_step's own forward would leave the same bits — skip it.
+-            if (acc_inputs_unchanged(m, d))
++            if (acc_inputs_unchanged(m, d)) {
++#if defined(BIKE_WORKPAIR_WITNESS)
++                workpair::before_integrate(step_, m, d, workpair::Path::cached_acc);
++#endif
+                 engine::step_skip_fresh(m, d);
+-            else
++            } else {
++#if defined(BIKE_WORKPAIR_WITNESS)
++                workpair::before_integrate(step_, m, d, workpair::Path::skip_vel);
++#endif
+                 engine::step_skip(m, d);
++            }
+         } else {
++#if defined(BIKE_WORKPAIR_WITNESS)
++            workpair::before_integrate(step_, m, d, workpair::Path::full);
++#endif
+             engine::step(m, d);
+         }
++#if defined(BIKE_WORKPAIR_WITNESS)
++        workpair::after_integrate(step_, m, d);
++#endif
+         acc_inputs_valid_ = false;
+         stepper_->note_posvel_stale();
+         return solve_tail({.t = t,
+@@ -1954,6 +1990,9 @@
+         // eligibility (and the endpoint kinematics the oracle records).
+         engine::forward(m, d);
+         stepper_->note_posvel_fresh();
++#if defined(BIKE_WORKPAIR_WITNESS)
++        workpair::after_forward(step_, m, d);
++#endif
+         for (const double value: buf(d->qpos, m->nq))
+             if (!std::isfinite(value))
+                 throw std::runtime_error(
+@@ -2267,6 +2306,21 @@
+         } else {
+             raw.effort_base = WireObject{};
+         }
++#if defined(BIKE_WORKPAIR_WITNESS)
++        if (workpair::replaced_period(step_)) {
++            std::erase_if(raw.channels, [](const auto &field) {
++                return field.first == "rider_joint_torques";
++            });
++            wire_set(raw.diagnostics, "workpair_replaced_plan", Wire(true));
++            raw.effort_state = rider::EffortDiagnostics{};
++            raw.effort_state->present = true;
++            raw.effort_state->power_limit_present = false;
++            raw.effort_base = WireObject{};
++            // select() rejects an invalid native proposal before replacement.
++            // There is no allocator verdict for the substituted vector.
++            raw.invalid_controller = false;
++        }
++#endif
+         raw.constraint_snapshot = last_constraint_snapshot_;
+         raw.full = in.full;
+         step_ += 1;
+@@ -2281,6 +2335,9 @@
+                         root_pitch_qposadr_)]});
+         crash_detector_.check(d, contacts_);
+         update_compiled_com_marker();
++#if defined(BIKE_WORKPAIR_WITNESS)
++        workpair::after_publish_raw(raw.interval_id, m, d);
++#endif
+         return raw;
+ }
+ 
+--- a/native/src/runtime/accounting.cpp
++++ b/native/src/runtime/accounting.cpp
+@@ -240,7 +240,12 @@
+     WireObject allocation;
+     for (const auto &[key, value] : object(required(raw.diagnostics, "rider_allocation")))
+         if (!key.starts_with("solution_")) allocation.emplace_back(key, value);
+-    set(channels, "rider_allocation", Wire(std::move(allocation)));
++#if defined(BIKE_WORKPAIR_WITNESS)
++    if (find(raw.diagnostics, "workpair_replaced_plan") != nullptr)
++        set(channels, "rider_allocation", Wire(nullptr));
++    else
++#endif
++        set(channels, "rider_allocation", Wire(std::move(allocation)));
+     set(channels, "attachment_samples", Wire(attachment_wire(attachments)));
+     WireObject component_work;
+     for (const auto &[name, force] : raw.components) {
+@@ -249,7 +254,21 @@
+                                                 dot(force, raw.qvel_mid) * dt_s));
+     }
+     set(channels, "component_work_j", Wire(std::move(component_work)));
+-    set(channels, "rider_control", Wire(terms_wire(effort.terms)));
++#if defined(BIKE_WORKPAIR_WITNESS)
++    if (find(raw.diagnostics, "workpair_replaced_plan") != nullptr) {
++        WireObject measured;
++        for (const auto &[name, term] : effort.terms) {
++            measured.emplace_back(name, Wire(WireObject{
++                {"selected_prewrite_nm", Wire(term.command_nm)},
++                {"solved_active_nm", Wire(term.solved_active_nm.value())}}));
++        }
++        set(channels, "rider_control", Wire(nullptr));
++        set(channels, "workpair_control", Wire(WireObject{
++            {"allocation", Wire("unavailable_for_substituted_plan")},
++            {"joint", Wire(std::move(measured))}}));
++    } else
++#endif
++        set(channels, "rider_control", Wire(terms_wire(effort.terms)));
+ }
+ 
+ } // namespace

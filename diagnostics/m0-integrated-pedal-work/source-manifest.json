@@ -1,0 +1,22 @@
+{
+  "base": "f7ba4408f863aebbe708e011b28ebd488d82bccf",
+  "format": "bikesim-workpair-review-source/v1",
+  "members": {
+    "README.md": {
+      "bytes": 3218,
+      "sha256": "85e12599bbaf6221b3e1ab0843facf752eb78387516fdc0ee717828e67173680"
+    },
+    "workpair-over-f7.diff": {
+      "bytes": 6897,
+      "sha256": "53dc30e5a660ab7990a6f5ceeadd4f208d9c9dca9861fe6acaea5b663b78f637"
+    },
+    "workpair.cpp": {
+      "bytes": 40046,
+      "sha256": "3bd533d865c0d95b1fcc59cfd532205c2732c7ffde628a2cce6892e149b1dac9"
+    },
+    "workpair_observer.hpp": {
+      "bytes": 987,
+      "sha256": "8b6b6fc53ad4579881c9135fd32b9ddd66bfe0fff75c99c1efe95aac71ff0f19"
+    }
+  }
+}

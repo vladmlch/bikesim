@@ -1,0 +1,22 @@
+--- a/native/src/runtime/step.cpp
++++ b/native/src/runtime/step.cpp
+@@ -1,3 +1,6 @@
++#if defined(BIKE_MOVING_M0_WITNESS)
++#include "moving_observer.hpp"
++#endif
+ // runtime/step.cpp — the owned physical step (plan A3).
+ //
+ // Ports PhysicalRuntime.apply_forces/_advance_physics statement-for-
+@@ -1516,6 +1519,12 @@
+                 // omission the oracle calls out). ensure_posvel_fresh
+                 // would leave the prior interval's arena in place.
+                 refresh_forward(m, d);
++                #if defined(BIKE_MOVING_M0_WITNESS)
++                moving_m0::capture(step_, m, d, engaged(rider_control_), command,
++                    advance, advance && !initializing_ ? control_clock_.period_s : dt,
++                    !active, stepper_->rider_contacts().state().enabled,
++                    config_.intent.enabled, sensed);
++                #endif
+                 torques = engaged(rider_control_).compute(
+                     d, command, advance,
+                     advance && !initializing_ ? control_clock_.period_s : dt,

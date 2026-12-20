@@ -1,0 +1,355 @@
+--- a/workpair-r2.cpp
++++ b/motor-match.cpp
+@@ -37,7 +37,7 @@
+     if (!ok) throw std::runtime_error(message);
+ }
+ constexpr double dt = .00125;
+-constexpr std::int64_t cut = 16, period = 4, limit = 24;
++constexpr std::int64_t cut = 16, period = 4, limit = cut+period;
+ constexpr int integration = static_cast<int>(mjSTATE_INTEGRATION);
+ constexpr std::string_view model_sha =
+     "9357dd440f78cc6b0d1aa30123296a79289758017c52b63c3f5410f69faeef22";
+@@ -225,7 +225,7 @@
+ struct RowEvidence {
+     std::optional<Endpoint> start,end;
+     std::optional<std::array<double,3>> torque;
+-    std::optional<double> motor;
++    std::optional<double> motor, motor_ctrl;
+     Plan requested, written, delivered;
+     std::vector<double> q_start, v_start, q_end, v_end;
+     std::optional<workpair::Path> path;
+@@ -238,12 +238,27 @@
+     std::optional<double> coast_in, coast_out;
+     double time=0.;
+ };
++struct MotorDonor {
++    std::int64_t id;
++    double start,end,torque;
++};
++using MotorSchedule=std::array<MotorDonor,static_cast<std::size_t>(period)>;
++struct MotorMismatch final : std::exception {
++    MotorDonor donor;
++    const char* phase;
++    double observed;
++    bool integrated;
++    MotorMismatch(const MotorDonor& d,const char* where,double got,bool did_integrate) noexcept
++        : donor(d),phase(where),observed(got),integrated(did_integrate) {}
++    const char* what() const noexcept override {return "B motor does not match the live A donor";}
++};
+ struct Arm {
+     const char* label;
+     double alpha;
+     const Arm* oracle;
+     std::array<RowEvidence,static_cast<std::size_t>(limit-cut)> rows{};
+-    std::array<Due,4> ticks{};
++    std::array<Due,3> ticks{};
++    std::optional<MotorSchedule> motor_schedule;
+     std::array<std::size_t,9> actuators{};
+     std::vector<std::string> joint_names;
+     std::string next16_state, next16_model;
+@@ -263,8 +278,57 @@
+ }
+ bool watch(std::int64_t i) {return active!=nullptr && i>=cut && i<limit;}
+ std::optional<std::size_t> tick(std::int64_t i) {
+-    if (i==8 || i==12 || i==16 || i==20) return static_cast<std::size_t>((i-8)/4);
++    if (i==8 || i==12 || i==16) return static_cast<std::size_t>((i-8)/4);
+     return {};
++}
++const MotorDonor& selected_motor(const Arm& arm,std::int64_t i) {
++    require(arm.oracle!=nullptr && arm.motor_schedule.has_value() && i>=cut && i<limit,
++            "B motor cap without a closed live A donor");
++    const auto& d=arm.motor_schedule->at(static_cast<std::size_t>(i-cut));
++    require(d.id==i && std::isfinite(d.start) && bits(d.end,d.start+dt) &&
++            std::isfinite(d.torque) && d.torque>0.,"live A positive motor donor or interval differs");
++    return d;
++}
++std::string donor_hash(const MotorDonor& d) {
++    const std::array<std::uint64_t,4> words{
++        std::bit_cast<std::uint64_t>(d.id),std::bit_cast<std::uint64_t>(d.start),
++        std::bit_cast<std::uint64_t>(d.end),std::bit_cast<std::uint64_t>(d.torque)};
++    return bike::io::sha256(std::as_bytes(std::span(words)));
++}
++std::size_t shaft_actuator(const mjModel& m,std::optional<double> donor) {
++    const int mot=model_access::resolve_id(&m,mjOBJ_ACTUATOR,"mid_drive");
++    const int crank=model_access::resolve_id(&m,mjOBJ_JOINT,"crank_spin");
++    const auto i=static_cast<std::size_t>(mot);
++    const auto ji=static_cast<std::size_t>(crank);
++    require(model_access::readonly_buffer(m.actuator_trntype,m.nu)[i]==mjTRN_JOINT &&
++            model_access::readonly_buffer(m.actuator_trnid,2*m.nu)[2*i]==crank &&
++            model_access::readonly_buffer(m.jnt_type,m.njnt)[ji]==mjJNT_HINGE &&
++            model_access::readonly_buffer(m.actuator_dyntype,m.nu)[i]==mjDYN_NONE &&
++            model_access::readonly_buffer(m.actuator_actadr,m.nu)[i]==-1 &&
++            model_access::readonly_buffer(m.actuator_gaintype,m.nu)[i]==mjGAIN_FIXED &&
++            bits(model_access::readonly_buffer(m.actuator_gainprm,mjNGAIN*m.nu)[mjNGAIN*i],1.) &&
++            model_access::readonly_buffer(m.actuator_biastype,m.nu)[i]==mjBIAS_NONE,
++            "mid_drive is not the stateless unit-gain crank motor");
++    const auto gear=model_access::readonly_buffer(m.actuator_gear,6*m.nu).subspan(6*i,6);
++    require(bits(gear.front(),1.) && std::ranges::all_of(gear.subspan(1),[](double x){return x==0.;}),
++            "mid_drive transmission gear is not +1 at the crank");
++    const auto range=model_access::readonly_buffer(m.actuator_ctrlrange,2*m.nu).subspan(2*i,2);
++    require(model_access::readonly_buffer(m.actuator_ctrllimited,m.nu)[i]!=0 &&
++            (m.opt.disableflags & mjDSBL_CLAMPCTRL)==0 && range[0]==0. &&
++            std::isfinite(range[1]) && range[1]>0. &&
++            (!donor || (*donor>=range[0] && *donor<=range[1])),
++            "A motor donor does not fit the active native actuator control range");
++    if (donor && model_access::readonly_buffer(m.actuator_forcelimited,m.nu)[i]!=0) {
++        const auto force=model_access::readonly_buffer(m.actuator_forcerange,2*m.nu).subspan(2*i,2);
++        require(*donor>=force[0] && *donor<=force[1],"A motor donor outside native actuator force range");
++    }
++    return i;
++}
++void require_motor(const Arm& arm,std::int64_t i,const char* phase,double observed,bool integrated) {
++    if(arm.oracle==nullptr) return;
++    const auto& donor=selected_motor(arm,i);
++    if(!std::isfinite(observed) || !bits(observed,donor.torque))
++        throw MotorMismatch(donor,phase,observed,integrated);
+ }
+ std::vector<double> read_state(const double* p,mjtSize count) {
+     const auto v=model_access::readonly_buffer(p,count);
+@@ -350,14 +414,17 @@
+             c.joints().size()==9 && cmd.enabled && bits(period_s,dt*static_cast<double>(period)),
+             "M0 entry/clock differs");
+     require(mjcb_control==nullptr,"control callback present");
++    if(i==cut && active->oracle!=nullptr) {
++        const auto& dnr=selected_motor(*active,i);
++        require(bits(dnr.start,d->time),"A motor donor not at the B compute entry clock");
++        const auto motor=shaft_actuator(*m,dnr.torque);
++        require_motor(*active,i,"pre_m0_ctrl",model_access::readonly_buffer(d->ctrl,m->nu)[motor],false);
++    }
+     w.time=checked_number(d->time);
+     w.pre_state=integration_hash(*m,*d);
+     w.model=model_hash(*m);
+     w.incoming=spindle_hash(c);
+     w.coast_in=c.state().coast_hold_nm;
+-    if(i==cut+period)
+-        require(same_optional(w.coast_in,active->ticks.at(2).coast_out),
+-                "native coast changed before next due compute");
+     if(w.coast_in) (void)checked_number(*w.coast_in);
+     w.cmd=cmd_hash(cmd,period_s,support,recovery,sensed);
+     if(i==cut && active->oracle!=nullptr) require_same(w,active->oracle->ticks.at(*t),false);
+@@ -410,7 +477,7 @@
+ void workpair::before_write(std::int64_t i,const rider::SpindleController& c,const Plan& p) {
+     if(!watch(i)) return;
+     auto& row=evidence(i);
+-    const auto t=i<cut+period ? 2U : 3U;
++    const auto t=2U;
+     require(row.requested.empty() && c.joints().size()==9 && equal_plan(p,active->ticks.at(t).chosen),
+             "actual ControlClock schedule differs");
+     row.requested=p;
+@@ -439,6 +506,13 @@
+     row.q_start=read_state(d->qpos,m->nq);
+     row.v_start=read_state(d->qvel,m->nv);
+     const auto ctrl=model_access::readonly_buffer(d->ctrl,m->nu);
++    const MotorDonor* donor=active->oracle!=nullptr ? &selected_motor(*active,i) : nullptr;
++    if(donor!=nullptr) require(bits(donor->start,d->time),"A motor donor not at the B integration entry clock");
++    const auto motor=shaft_actuator(*m,donor ? std::optional(donor->torque) : std::nullopt);
++    require(std::ranges::find(active->actuators,motor)==active->actuators.end(),
++            "mid_drive aliases a rider actuator");
++    require_motor(*active,i,"pre_integrate_ctrl",ctrl[motor],false);
++    row.motor_ctrl=checked_number(ctrl[motor]);
+     for(std::size_t k=0;k<active->actuators.size();++k)
+         row.written.emplace_back(active->joint_names.at(k),checked_number(ctrl[active->actuators.at(k)]));
+     if(i==cut) {
+@@ -475,8 +549,11 @@
+     row.q_end=read_state(d->qpos,m->nq);
+     row.v_end=read_state(d->qvel,m->nv);
+     const auto solved=model_access::readonly_buffer(d->actuator_force,m->nu);
+-    const auto motor_id=model_access::resolve_id(m,mjOBJ_ACTUATOR,"mid_drive");
+-    row.motor=checked_number(solved[static_cast<std::size_t>(motor_id)]);
++    const MotorDonor* donor=active->oracle!=nullptr ? &selected_motor(*active,i) : nullptr;
++    if(donor!=nullptr) require(bits(donor->end,d->time),"A motor donor not at the B integration exit clock");
++    const auto motor=shaft_actuator(*m,donor ? std::optional(donor->torque) : std::nullopt);
++    require_motor(*active,i,"solved_actuator",solved[motor],true);
++    row.motor=checked_number(solved[motor]);
+     for(std::size_t k=0;k<active->actuators.size();++k)
+         row.delivered.emplace_back(active->joint_names.at(k),checked_number(solved[active->actuators.at(k)]));
+ }
+@@ -569,6 +646,7 @@
+         require(bits(t[2],wire_torque) && std::abs((t[0]+t[1])-t[2])<=1e-8,
+                 "pedal equality sums differ from accepted solved reaction");
+         const double motor=mandatory(&object(s.channels,"drive"),"motor_torque_nm");
++        require_motor(arm,id,"accounted_wire",motor,true);
+         require(raw.motor && bits(*raw.motor,motor),"native drive torque differs from solved mid_drive actuator");
+         const auto& actual=object(s.channels,"rider_active_delivered_nm");
+         require(actual.size()==9 && raw.written.size()==9 && raw.delivered.size()==9,"solved rider roster");
+@@ -651,7 +729,7 @@
+     require(!arm.next16_state.empty() && !arm.next16_model.empty() &&
+             arm.rows.front().path && !arm.rows.front().except_ctrl_sha.empty(),
+             "absent fork/integrate phase");
+-    for(const std::int64_t i:{8,12,16,20}) {
++    for(const std::int64_t i:{8,12,16}) {
+         const auto& w=arm.ticks.at(*tick(i));
+         if(w.pre_state.empty()) continue;
+         require(!w.fresh.empty() && !w.held.empty() && !w.chosen.empty(),"due phase not complete");
+@@ -667,6 +745,76 @@
+         o<<'\n';
+     }
+     require(static_cast<bool>(o),"phase output");
++}
++MotorSchedule live_motor_schedule(const Runtime& sim,const Arm& arm) {
++    const auto samples=sim.recorded_intervals();
++    require(arm.oracle==nullptr && !arm.first_invalid &&
++            samples.size()==static_cast<std::size_t>(limit),"no complete live A donor period");
++    MotorSchedule donors{};
++    for(std::int64_t i=cut;i<limit;++i) {
++        const auto k=static_cast<std::size_t>(i-cut);
++        const auto& s=*samples[static_cast<std::size_t>(i)];
++        const auto& raw=arm.rows.at(k);
++        const auto& drive=object(s.channels,"drive");
++        const auto& control=object(s.channels,"control");
++        const double actual=mandatory(&drive,"motor_torque_nm");
++        require(s.interval_id==i && raw.start && raw.end && raw.motor && raw.motor_ctrl &&
++                bits(s.time_s,raw.start->time) && bits(s.end_time_s,raw.end->time) &&
++                bits(s.end_time_s,s.time_s+dt) && bits(*raw.motor,actual) && actual>0. &&
++                sw::is_none(sw::required(control,"motor_torque_nm")) &&
++                sw::is_none(sw::required(control,"motor_limit_nm")) &&
++                sw::is_none(sw::required(drive,"motor_setpoint_nm")) &&
++                sw::is_none(sw::required(drive,"motor_limit_nm")) &&
++                !flag(drive,"motor_braking") && model_ok(s) && numeric_ok(s),
++                "A donor interval/raw/wire/control differs");
++        donors.at(k)={.id=i,.start=s.time_s,.end=s.end_time_s,.torque=actual};
++    }
++    return donors;
++}
++void emit_motor_match(const std::filesystem::path& out,const Runtime& a,const Arm& A,
++                      const Runtime& b,const Arm& B) {
++    const auto ra=a.recorded_intervals(), rb=b.recorded_intervals();
++    require(ra.size()==static_cast<std::size_t>(limit) && rb.size()==ra.size(),
++            "no complete accounted motor match");
++    auto motor=stream(out/"motor-match.tsv");
++    motor<<"interval_id\tstart_s\tend_s\tdonor_sha256\tdonor_origin\ttarget_nm"
++           "\ta_ctrl_nm\ta_solved_nm\ta_wire_nm\ta_motor_request_nm"
++           "\tb_ctrl_nm\tb_solved_nm\tb_wire_nm\tb_motor_request_nm"
++           "\tb_motor_limited_request_nm\tb_cap_nm\tb_motor_braking\tmatch\n";
++    for(std::int64_t i=cut;i<limit;++i) {
++        const auto k=static_cast<std::size_t>(i-cut), ix=static_cast<std::size_t>(i);
++        const auto& da=object(ra[ix]->channels,"drive");
++        const auto& db=object(rb[ix]->channels,"drive");
++        const auto& cb=object(rb[ix]->channels,"control");
++        const auto& target=selected_motor(B,i);
++        const auto& ae=A.rows.at(k);
++        const auto& be=B.rows.at(k);
++        const double bw=mandatory(&db,"motor_torque_nm");
++        const double aw=mandatory(&da,"motor_torque_nm");
++        const double cap=mandatory(&db,"motor_limit_nm");
++        const double req=mandatory(&db,"motor_request_nm");
++        const double limited=mandatory(&db,"motor_limited_request_nm");
++        const bool braking=flag(db,"motor_braking");
++        require(ae.motor_ctrl && ae.motor && be.motor_ctrl && be.motor &&
++                ra[ix]->interval_id==target.id && rb[ix]->interval_id==target.id &&
++                bits(ra[ix]->time_s,target.start) && bits(rb[ix]->time_s,target.start) &&
++                bits(ra[ix]->end_time_s,target.end) && bits(rb[ix]->end_time_s,target.end) &&
++                bits(*ae.motor,target.torque) && bits(aw,target.torque) &&
++                bits(*be.motor_ctrl,target.torque) && bits(*be.motor,target.torque) &&
++                bits(cap,target.torque) && bits(mandatory(&cb,"motor_limit_nm"),target.torque) &&
++                bits(limited,target.torque) && req>=target.torque && !braking &&
++                sw::is_none(sw::required(cb,"motor_torque_nm")) &&
++                sw::is_none(sw::required(db,"motor_setpoint_nm")),
++                "native motor matching clock/controller latch not established");
++        require_motor(B,i,"accounted_wire",bw,true);
++        motor<<i<<'\t'<<target.start<<'\t'<<target.end<<'\t'<<donor_hash(target)
++             <<"\tlive_A_closed_period\t"<<target.torque<<'\t'<<*ae.motor_ctrl<<'\t'
++             <<*ae.motor<<'\t'<<aw<<'\t'<<mandatory(&da,"motor_request_nm")<<'\t'
++             <<*be.motor_ctrl<<'\t'<<*be.motor<<'\t'<<bw<<'\t'<<req<<'\t'
++             <<limited<<'\t'<<cap<<'\t'<<(braking?1:0)<<"\tbit_exact\n";
++    }
++    motor.close();
++    require(static_cast<bool>(motor),"cannot close motor match receipt");
+ }
+ void run(const std::filesystem::path& fixture,const std::filesystem::path& out) {
+     require(std::filesystem::is_directory(out) && std::filesystem::is_empty(out),
+@@ -690,6 +838,7 @@
+     Model lookup{engine::load_model_image(b1->model.mjb),mj_deleteModel};
+     require(lookup!=nullptr,"fixture MJB load");
+     const Ids adr=ids(*lookup);
++    (void)shaft_actuator(*lookup,std::nullopt);
+     auto a=std::make_unique<Runtime>(std::move(*b1));
+     auto b=std::make_unique<Runtime>(std::move(*b2));
+     auto arm_a=std::make_unique<Arm>();
+@@ -729,9 +878,20 @@
+              <<side<<"_vx_"<<mark<<"_mps\t"<<side<<"_vz_"<<mark<<"_mps";
+     w<<"\tmodel_valid\tnumerically_valid\treasons\n";
+     cmd<<"arm\tinterval_id\tjoint\tselected_prewrite_nm\twritten_ctrl\tsolved_active_nm\n";
+-    std::int64_t dispatched=cut+period;
+-    advance(*a,A,control,dispatched);advance(*b,B,control,dispatched);
+-    require(A.selected && B.selected,"unconsumed intervention");
++
++    constexpr auto dispatched=limit;
++    require(!control.motor_torque_nm && !control.motor_limit_nm,"reference A motor policy changed");
++    advance(*a,A,control,dispatched);
++    read_rows(w,cmd,poses,contacts,efforts,*a,A,cut,dispatched,adr,max_comp,max_gap);
++    require(A.selected && !A.first_invalid,"no closed valid A period for the motor cap");
++    B.motor_schedule=live_motor_schedule(*a,A);
++    for(std::int64_t i=cut;i<dispatched;++i) {
++        const auto& donor=selected_motor(B,i);
++        auto b_control=control;
++        b_control.motor_limit_nm=donor.torque;
++        advance(*b,B,b_control,i+1);
++    }
++    require(B.selected,"unconsumed B leg intervention");
+     const auto& dA=A.rows.front().delivered;
+     const auto& dB=B.rows.front().delivered;
+     std::size_t delivery_changes=0;
+@@ -740,15 +900,8 @@
+         ++delivery_changes;
+     }
+     require(dA.size()==9 && dB.size()==9 && delivery_changes>0,"no actual leg moment intervention");
+-    read_rows(w,cmd,poses,contacts,efforts,*a,A,cut,dispatched,adr,max_comp,max_gap);
+     read_rows(w,cmd,poses,contacts,efforts,*b,B,cut,dispatched,adr,max_comp,max_gap);
+-    if(!A.first_invalid && !B.first_invalid) {
+-        const auto from=dispatched;
+-        dispatched=limit;
+-        advance(*a,A,control,dispatched);advance(*b,B,control,dispatched);
+-        read_rows(w,cmd,poses,contacts,efforts,*a,A,from,dispatched,adr,max_comp,max_gap);
+-        read_rows(w,cmd,poses,contacts,efforts,*b,B,from,dispatched,adr,max_comp,max_gap);
+-    }
++    emit_motor_match(out,*a,A,*b,B);
+     w.close();cmd.close();poses.close();contacts.close();efforts.close();
+     require(static_cast<bool>(w) && static_cast<bool>(cmd) && static_cast<bool>(poses) &&
+             static_cast<bool>(contacts) && static_cast<bool>(efforts),"cannot close work outputs");
+@@ -762,7 +915,7 @@
+     auto plans=stream(out/"due-plans.tsv");
+     plans<<"arm\tinterval_id\tjoint\theld_nm\tfresh_nm\tchosen_nm\n";
+     for(const Arm* arm:{&A,&B})
+-        for(const std::int64_t i:{8,12,16,20}) {
++        for(const std::int64_t i:{8,12,16}) {
+             const auto& d=arm->ticks.at(*tick(i));
+             for(const auto& [n,x]:d.fresh)
+                 plans<<arm->label<<'\t'<<i<<'\t'<<n<<'\t'<<planned(d.held,n)<<'\t'
+@@ -781,8 +934,9 @@
+             <<'\t'<<delivery_changes<<'\n';
+     terminal.close();
+     require(static_cast<bool>(terminal),"cannot close terminal");
+-    std::cout<<"WORKPAIR_OBSERVED cutoff="<<last<<" dispatched_next="<<dispatched
+-             <<" native_advances="<<(2*dispatched)<<'\n';
++    std::cout<<"MOTOR_MATCH_OBSERVED cutoff="<<last<<" dispatched_next="<<dispatched
++             <<" native_advances="<<(2*dispatched)<<" motor_matches="<<period
++             <<" physics_valid="<<(!A.first_invalid && !B.first_invalid ? 1 : 0)<<'\n';
+ }
+ } // namespace
+ 
+@@ -790,8 +944,23 @@
+     if(argc!=3) return 64;
+     try {
+         run(argv[1],argv[2]);
++    } catch(const MotorMismatch& e) {
++        try {
++            auto out=stream(std::filesystem::path(argv[2])/"motor-stop.tsv");
++            out<<"interval_id\tstart_s\tend_s\tphase\ttarget_nm\tobserved_nm\tintegrated\n"
++               <<e.donor.id<<'\t'<<e.donor.start<<'\t'<<e.donor.end<<'\t'<<e.phase<<'\t'<<e.donor.torque<<'\t';
++            if(std::isfinite(e.observed)) out<<e.observed; else out<<"nonfinite";
++            out<<'\t'<<(e.integrated ? 1 : 0)<<'\n';
++            out.close();
++            require(static_cast<bool>(out),"cannot close exact motor mismatch receipt");
++        } catch(const std::exception& write_error) {
++            std::cerr<<"MOTOR_MATCH_RECEIPT_ERROR "<<write_error.what()<<'\n';
++            return 1;
++        }
++        std::cerr<<"MOTOR_MATCH_REJECTED interval="<<e.donor.id<<" phase="<<e.phase<<'\n';
++        return 2;
+     } catch(const std::exception& e) {
+-        std::cerr<<"WORKPAIR_REJECTED "<<e.what()<<'\n';
++        std::cerr<<"MOTOR_MATCH_REJECTED "<<e.what()<<'\n';
+         return 1;
+     }
+     return 0;

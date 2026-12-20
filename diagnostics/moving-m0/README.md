@@ -90,3 +90,30 @@ Do not treat the neutral result and a later accepted force as two solutions
 at one state. Agreement of direction may support an immediate contribution,
 not causation for the accepted trajectory reversal. The Darwin-specific
 `m0-phase-capture/capture_gate.py` is neither used nor opened up for this run.
+
+## Pose companion readback
+
+The companion native producer emits the original support TSV again plus a
+26-position/26-velocity table and the joint name/index table. First require a
+successful terminal receipt, byte-identical complete support TSV, and the same
+source state hash at the observed due tick. Then project only the chosen
+state rows:
+
+```sh
+python3 -B diagnostics/moving-m0/moving_pose_readback.py \
+  --accepted-original "$ORIGINAL_TRACE" --accepted-rebuilt "$COMPANION_TRACE" \
+  --accepted-sha256 "$EXPECTED_ORIGINAL_SHA" --pose "$POSE_TRACE" \
+  --pose-sha256 "$EXPECTED_POSE_SHA" --catalog "$JOINT_CATALOG" \
+  --catalog-sha256 "$EXPECTED_CATALOG_SHA" --due-sha256 "$ACTUAL_DUE_STATE_SHA" \
+  --expected-due-sha256 "$ORIGINAL_DUE_STATE_SHA" --native-rc "$COMPANION_RC" \
+  --last "$LAST_ID" --first-selected "$FIRST_SELECTED" --last-selected "$LAST_SELECTED"
+```
+
+This checks catalog bijectivity and the complete row/clock join, then crosschecks
+crank and world-root X fields against the incoming support TSV. Do not equate
+changes in the world-axis root-coordinate difference with the longitudinal
+displacement in a rotating bike frame. Angles are joint coordinates. The
+first model violation is sticky; the count of false model-valid bits is not
+a count of distinct violations. Results remain diagnostics of the selected
+native trajectory, not cross-platform, source-restart, road or physical
+acceptance validation.
